@@ -482,6 +482,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>网易云私信 → 歌单</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 38 38'%3E%3Ccircle cx='19' cy='19' r='19' fill='%231ed760'/%3E%3Cpath d='M20.94 11.76A7.5 7.5 0 1 1 11.76 17.06' stroke='%23000' stroke-width='3' fill='none'/%3E%3C/svg%3E">
 <style>
 :root{
   --bg:#121212; --s1:#181818; --s2:#1f1f1f; --s3:#252525;
