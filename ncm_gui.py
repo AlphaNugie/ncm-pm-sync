@@ -252,6 +252,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001
                 return self._err(str(e))
 
+        if path == "/api/clean-scan" and method == "POST":
+            return self._clean_scan(self._body())
+
+        if path == "/api/clean-delete" and method == "POST":
+            return self._clean_delete(self._body())
+
         self._err("未知接口：" + path, 404)
 
     # ---- 各业务端点 ----
@@ -307,7 +313,8 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:
                 return self._err("登录态无效，请重新扫码登录")
             data = c.get("/user/playlist", uid=int(uid), limit=100)
-            pls = [{"id": p.get("id"), "name": p.get("name"), "trackCount": p.get("trackCount")}
+            pls = [{"id": p.get("id"), "name": p.get("name"), "trackCount": p.get("trackCount"),
+                    "subscribed": bool(p.get("subscribed"))}
                    for p in data.get("playlist", [])]
             return self._ok(playlists=pls)
         except Exception as e:  # noqa: BLE001
@@ -366,6 +373,69 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(playlist_id=pid, track_ids=ids)
         except Exception as e:  # noqa: BLE001
             return self._err(str(e))
+
+    def _clean_scan(self, body: dict) -> None:
+        try:
+            pid = int(body.get("playlist_id") or 0)
+        except (TypeError, ValueError):
+            return self._err("无效的歌单 id")
+        if not pid:
+            return self._err("请选择目标歌单")
+        if not BUSY.acquire(blocking=False):
+            return self._err("已有任务在执行，请稍候")
+        try:
+            cfg = load_cfg()
+            c = core.NcmClient(cfg)
+            if not c.load_cookie(HERE / cfg["cookie_file"]):
+                return self._err("未登录")
+            uid = self._uid(c)
+            if not uid:
+                return self._err("cookie 已失效，请重新登录")
+            res = core.scan_unliked(c, pid, uid)
+            core.log(f"歌单清理：确认未红心 {len(res['unliked'])} 首，未核实 {res['unknown']} 首")
+            return self._ok(unliked=res["unliked"], unknown=res["unknown"])
+        except Exception as e:  # noqa: BLE001
+            core.log(f"清理扫描失败：{e}")
+            return self._err(str(e))
+        finally:
+            BUSY.release()
+
+    def _clean_delete(self, body: dict) -> None:
+        try:
+            pid = int(body.get("playlist_id") or 0)
+            ids = [int(x) for x in (body.get("ids") or [])]
+        except (TypeError, ValueError):
+            return self._err("参数无效")
+        if not pid or not ids:
+            return self._err("没有要删除的曲目")
+        if not BUSY.acquire(blocking=False):
+            return self._err("已有任务在执行，请稍候")
+        try:
+            cfg = load_cfg()
+            c = core.NcmClient(cfg)
+            if not c.load_cookie(HERE / cfg["cookie_file"]):
+                return self._err("未登录")
+            uid = self._uid(c)
+            if not uid:
+                return self._err("cookie 已失效，请重新登录")
+            # 信任边界：只能清理自己创建的歌单
+            pls = c.get("/user/playlist", uid=uid, limit=200).get("playlist", [])
+            if not any(int(p.get("id") or 0) == pid and not p.get("subscribed") for p in pls):
+                return self._err("只能清理自己创建的歌单（收藏的歌单不可修改）")
+            r = core.delete_tracks(c, pid, ids, cfg)
+            return self._ok(deleted=r["deleted"], error=r["error"])
+        except Exception as e:  # noqa: BLE001
+            core.log(f"清理删除失败：{e}")
+            return self._err(str(e))
+        finally:
+            BUSY.release()
+
+    @staticmethod
+    def _uid(c) -> int | None:
+        acc = c.get("/user/account")
+        profile = acc.get("profile") or (acc.get("data") or {}).get("profile") or {}
+        uid = profile.get("userId") or (acc.get("data") or {}).get("userId")
+        return int(uid) if uid else None
 
     def _plan(self) -> None:
         global LAST_PLAN, LAST_PLAN_AT
@@ -717,6 +787,7 @@ pre.jsonview{background:var(--s2); border-radius:8px; padding:14px; max-height:3
         <option value="added">仅入库</option>
         <option value="skip">仅跳过</option>
         <option value="error">仅失败</option>
+        <option value="deleted">仅删除</option>
         <option value="dry_run">仅预演</option>
       </select>
       <button class="btn dark sm" onclick="loadHistory()">刷新</button>
@@ -746,6 +817,34 @@ pre.jsonview{background:var(--s2); border-radius:8px; padding:14px; max-height:3
       <a href="/api/file/discover_dump.json">discover_dump.json</a>
     </div>
     <div class="hint">探测结果用于校准私信报文解析 · 同步的入库明细在审计流水中</div>
+  </section>
+
+  <!-- ⑥ 歌单清理 -->
+  <section class="card wide">
+    <h2><span class="idx">6</span>歌单清理 · 删除未红心曲目</h2>
+    <div class="row">
+      <div style="flex:2"><label>目标歌单（可搜索）</label>
+        <select id="cleanPl"></select>
+      </div>
+      <div style="flex:1"><label>搜索</label>
+        <input id="cleanPlSearch" placeholder="输入歌单名过滤…" oninput="filterCleanPl()">
+      </div>
+    </div>
+    <div class="btnrow" style="margin-top:0">
+      <button class="btn green" id="btnCleanScan" onclick="doCleanScan()">查找未红心</button>
+      <button class="btn outline" id="btnCleanDel" onclick="doCleanDelete()" disabled>删除勾选</button>
+    </div>
+    <div class="summary" id="cleanSummary">先选歌单再点「查找未红心」。只把<b>确认</b>未红心的曲目列出来（默认全选）；红心状态无法核实的曲目一律跳过、绝不进删除列表。删除只从所选歌单移除，不影响红心状态。</div>
+    <div class="tablewrap">
+      <table id="cleanTable" style="display:none">
+        <thead><tr>
+          <th style="width:34px"><input type="checkbox" class="chk" id="chkCleanAll" onchange="toggleCleanAll(this)"></th>
+          <th>曲名</th><th>艺术家</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="hint">删除不可撤销，执行前有二次确认 · 每次删除记入审计流水（④ 区可查）</div>
   </section>
 </div>
 
@@ -1007,6 +1106,88 @@ function checkUndet() {
   toast(n ? `已勾选 ${n} 条状态未定` : '没有可勾选的状态未定条目', n ? 'ok' : 'err');
 }
 
+/* ---------- ⑥ 歌单清理 ---------- */
+let CLEAN_PL = [];
+
+async function loadCleanPl() {
+  try {
+    const ps = (await api('/api/playlists')).playlists || [];
+    CLEAN_PL = ps.filter(p => !p.subscribed);   // 只留自己创建的歌单
+    filterCleanPl();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function filterCleanPl() {
+  const q = ($('cleanPlSearch').value || '').trim().toLowerCase();
+  const sel = $('cleanPl');
+  const cur = sel.value;
+  const items = CLEAN_PL.filter(p => !q || (p.name || '').toLowerCase().includes(q));
+  sel.innerHTML = items.map(p =>
+    `<option value="${p.id}">${p.name}（${p.trackCount || 0}首）</option>`).join('')
+    || '<option value="">无匹配歌单</option>';
+  if (items.some(p => String(p.id) === cur)) sel.value = cur;
+}
+
+function toggleCleanAll(el) {
+  document.querySelectorAll('#cleanTable .cleanchk').forEach(c => c.checked = el.checked);
+}
+
+function renderClean(r) {
+  const list = r.unliked || [];
+  const rows = list.map(([id, name, artist]) => `
+    <tr>
+      <td><input type="checkbox" class="chk cleanchk" data-id="${id}" checked></td>
+      <td title="id ${id}">${name || '#' + id}</td>
+      <td>${artist || '-'}</td>
+    </tr>`).join('');
+  const tb = $('cleanTable');
+  tb.querySelector('tbody').innerHTML = rows || '<tr><td colspan="3" class="hint">没有确认未红心的曲目</td></tr>';
+  tb.style.display = list.length ? 'table' : 'none';
+  $('chkCleanAll').checked = list.length > 0;
+  $('btnCleanDel').disabled = list.length === 0;
+  let msg = `确认未红心 <b>${list.length}</b> 首（默认全选，可取消勾选）`;
+  if (r.unknown) {
+    msg += `；<span style="color:var(--orange)">另有 ${r.unknown} 首未能核实红心状态，已跳过（不进删除列表）</span>`;
+  }
+  $('cleanSummary').innerHTML = msg;
+}
+
+async function doCleanScan() {
+  const pid = Number($('cleanPl').value);
+  if (!pid) return toast('请先选择目标歌单', 'err');
+  const btn = $('btnCleanScan');
+  busy(btn, true, '查找中');
+  $('cleanSummary').innerHTML = '<span class="spin"></span> 正在拉取歌单曲目与红心表…';
+  try {
+    const r = await api('/api/clean-scan', {method: 'POST', body: {playlist_id: pid}});
+    renderClean(r);
+  } catch (e) { toast(e.message, 'err'); $('cleanSummary').textContent = '查找失败：' + e.message; }
+  finally { busy(btn, false); }
+}
+
+async function doCleanDelete() {
+  const rows = Array.from(document.querySelectorAll('#cleanTable .cleanchk:checked'));
+  const ids = rows.map(c => Number(c.dataset.id));
+  if (!ids.length) return toast('请先勾选要删除的曲目', 'err');
+  if (!confirm(`将从歌单移除 ${ids.length} 首（不可撤销）。确定？`)) return;
+  const btn = $('btnCleanDel');
+  busy(btn, true, '删除中');
+  try {
+    const r = await api('/api/clean-delete', {method: 'POST', body: {playlist_id: Number($('cleanPl').value), ids}});
+    const done = new Set((r.deleted || []).map(Number));
+    rows.forEach(c => { if (done.has(Number(c.dataset.id))) c.closest('tr').remove(); });
+    if (r.error) {
+      toast(`已删 ${done.size} 首后中止：${r.error}`, 'err');
+      $('cleanSummary').innerHTML = `<span style="color:var(--red)">删除中止：${r.error}</span> · 已移除 ${done.size} 首，其余未动`;
+    } else {
+      toast(`已从歌单移除 ${done.size} 首`, 'ok');
+      $('cleanSummary').innerHTML = `已移除 <b>${done.size}</b> 首 · 可重新「查找未红心」核对剩余`;
+    }
+    loadHistory();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { busy(btn, false); }
+}
+
 async function doPlan(force) {
   const btn = force ? $('btnPlanForce') : $('btnPlan');
   busy(btn, true, '采集中');
@@ -1073,9 +1254,9 @@ async function loadHistory() {
     const filter = $('histFilter').value;
     let recs = (await api('/api/history?limit=80')).records;
     if (filter) recs = recs.filter(r => r.event === filter);
-    const EV = {added:'t-added', skip:'t-skip', error:'t-err', dry_run:'t-unread'};
+    const EV = {added:'t-added', skip:'t-skip', error:'t-err', dry_run:'t-unread', deleted:'t-err'};
     $('histBody').innerHTML = recs.length ? recs.map(r => {
-      const detail = r.event === 'added' || r.event === 'dry_run'
+      const detail = r.event === 'added' || r.event === 'dry_run' || r.event === 'deleted'
         ? `${r.count} 首 ${(r.track_ids || []).slice(0, 6).join(', ')}` + (r.count > 6 ? '…' : '')
         : (r.reason || r.error || '');
       return `<tr><td>${r.ts || ''}</td><td><span class="tag ${EV[r.event] || 't-skip'}">${r.event}</span></td>
@@ -1137,6 +1318,7 @@ function toggleLog() { $('logbody').style.display = $('logbody').style.display =
   await loadConfig();
   await refreshStatus();
   await loadHistory();
+  loadCleanPl();
   pollLogs();
   setInterval(pollLogs, 1500);
   setInterval(refreshStatus, 8000);

@@ -103,12 +103,15 @@ LOG_SINK = None  # GUI 可注入回调，实时捕获日志（值为 callable(st
 
 def log(msg: str) -> None:
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
-    print(line, flush=True)
     if LOG_SINK is not None:
         try:
             LOG_SINK(line)
         except Exception:  # noqa: BLE001
             pass
+    try:
+        print(line, flush=True)
+    except OSError:  # stdout 断开（如启动器先退出）不许打断扫描/删除
+        pass
 
 
 def record_event(cfg: dict, event: str, **fields: Any) -> None:
@@ -596,6 +599,82 @@ def add_tracks(c: NcmClient, pid: int, track_ids: list[int]) -> dict:
             log(f"  入库原始返回：{json.dumps(result, ensure_ascii=False)[:300]}")
             break
     return result
+
+
+# ----------------------------------------------------------------------------
+# 歌单清理：红心表判定 + 未红心曲目删除（GUI ⑥ 区）
+# ----------------------------------------------------------------------------
+
+
+def likelist_ids(c: NcmClient, uid: int) -> set[int] | None:
+    """
+    红心表（/likelist 一次全量返回 id 列表）。
+    拉取失败/响应异常返回 None——调用方不得据此判定「未红心」，只可判「未核实」。
+    shortcut: 单次全量视为完整（接口契约）；若出现超大红心表截断需补完整性校验。
+    """
+    try:
+        data = c.get("/likelist", uid=uid)
+    except Exception as e:  # noqa: BLE001
+        log(f"红心表拉取失败：{e}")
+        return None
+    if resp_code(data) != 200 or not isinstance(data.get("ids"), list):
+        log(f"红心表响应异常：{str(data)[:120]}")
+        return None
+    return {int(i) for i in data["ids"] if i}
+
+
+def playlist_tracks_full(c: NcmClient, pid: int) -> list[tuple[int, str, str]]:
+    """分页拉全歌单曲目 [(id, 曲名, 艺术家)]（接口 limit 上限 1000，offset 翻页，实测）。"""
+    out: list[tuple[int, str, str]] = []
+    offset = 0
+    while True:
+        data = c.get("/playlist/track/all", id=pid, limit=1000, offset=offset)
+        songs = data.get("songs") or []
+        for s in songs:
+            if not isinstance(s, dict) or not s.get("id"):
+                continue
+            artists = "、".join(a.get("name") or "" for a in (s.get("ar") or [])
+                               if isinstance(a, dict) and a.get("name"))
+            out.append((int(s["id"]), str(s.get("name") or ""), artists))
+        if len(songs) < 1000:
+            break
+        offset += 1000
+    return out
+
+
+def scan_unliked(c: NcmClient, pid: int, uid: int) -> dict:
+    """查找歌单中确认未红心的曲目。红心表失败时全部记未核实，unliked 必为空。"""
+    tracks = playlist_tracks_full(c, pid)
+    liked = likelist_ids(c, uid)
+    if liked is None:
+        return {"unliked": [], "unknown": len(tracks)}
+    return {"unliked": [t for t in tracks if t[0] not in liked], "unknown": 0}
+
+
+def delete_tracks(c: NcmClient, pid: int, track_ids: list[int], cfg: dict) -> dict:
+    """从歌单移除曲目（op=del，100/批，失败即停，全程审计）。返回 {deleted, error}。"""
+    deleted: list[int] = []
+    err = None
+    for i in range(0, len(track_ids), 100):
+        batch = track_ids[i : i + 100]
+        try:
+            res = c.post("/playlist/tracks", op="del", pid=pid, tracks=",".join(map(str, batch)))
+            code = resp_code(res)
+            if code != 200:
+                err = f"批次{i // 100 + 1} 失败 code={code}：{str(res)[:160]}"
+                break
+        except Exception as e:  # noqa: BLE001 网络抖动时不继续盲删
+            err = str(e)
+            break
+        deleted.extend(batch)
+        log(f"  已移除 {len(batch)} 首（累计 {len(deleted)}）")
+    if deleted:
+        record_event(cfg, "deleted", msg_id=f"clean:{pid}", sender="歌单清理",
+                     count=len(deleted), track_ids=deleted, playlist_id=pid)
+    if err:
+        log(f"  删除中止：{err}")
+        record_event(cfg, "error", msg_id=f"clean:{pid}", sender="歌单清理", error=err)
+    return {"deleted": deleted, "error": err}
 
 
 # ----------------------------------------------------------------------------
