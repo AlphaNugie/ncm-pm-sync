@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" width="256" height="256">
+  <!-- ncm-pm-sync 绿色笑脸 logo：绿圆 + 270° 缺口黑环（缺口居 11 点方向），与页面 .logo 样式等价 -->
+  <circle cx="19" cy="19" r="19" fill="#1ed760"/>
+  <path d="M20.94 11.76A7.5 7.5 0 1 1 11.76 17.06" stroke="#000" stroke-width="3" fill="none"/>
+</svg>
