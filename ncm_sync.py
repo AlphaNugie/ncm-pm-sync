@@ -51,6 +51,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -602,8 +603,37 @@ def add_tracks(c: NcmClient, pid: int, track_ids: list[int]) -> dict:
 
 
 # ----------------------------------------------------------------------------
-# 歌单清理：红心表判定 + 未红心曲目删除（GUI ⑥ 区）
+# 歌单清理：红心判定 + 未红心曲目删除/撤销（GUI ⑥ 区）
 # ----------------------------------------------------------------------------
+
+
+def norm_name(s: str) -> str:
+    """曲名/艺术家归一化（去空白、小写），用于同曲不同 id 的红心兜底匹配。"""
+    return "".join(str(s or "").split()).lower()
+
+
+def artist_tokens(s: str) -> set[str]:
+    """艺术家按顿号/逗号/斜杠/& 拆词归一（「范晓萱、落日飞车」→ {范晓萱, 落日飞车}）。"""
+    return {norm_name(p) for p in re.split(r"[、,，/／&＆]| and ", str(s or "")) if p.strip()}
+
+
+def is_hearted(track: tuple[int, str, str], ids: set[int], names: set[str],
+               pairs: set[tuple[str, str]], blank_names: set[str]) -> bool:
+    """判红心：id 命中，或「同名且艺术家有交集」命中（同曲不同 id 兜底）。
+    任一侧缺艺术家时退化为同名匹配，偏安全方向。
+    shortcut: 同名同艺不同曲会被保守视为红心（不进删除列表）。"""
+    tid, name, artist = track
+    if tid in ids:
+        return True
+    n = norm_name(name)
+    if n not in names:
+        return False
+    if n in blank_names:
+        return True
+    mine = artist_tokens(artist)
+    if not mine:
+        return True
+    return any((n, t) in pairs for t in mine)
 
 
 def likelist_ids(c: NcmClient, uid: int) -> set[int] | None:
@@ -642,17 +672,91 @@ def playlist_tracks_full(c: NcmClient, pid: int) -> list[tuple[int, str, str]]:
     return out
 
 
+def find_like_playlist_id(c: NcmClient, uid: int) -> int | None:
+    """定位「喜欢的音乐」歌单：名字以「喜欢的音乐」结尾，或 id==uid 兜底。"""
+    try:
+        data = c.get("/user/playlist", uid=uid, limit=200)
+    except Exception as e:  # noqa: BLE001
+        log(f"歌单列表拉取失败：{e}")
+        return None
+    for p in data.get("playlist", []):
+        if int(p.get("id") or 0) == int(uid) or str(p.get("name") or "").endswith("喜欢的音乐"):
+            return int(p["id"])
+    return None
+
+
+def liked_snapshot(c: NcmClient, uid: int) -> dict | None:
+    """
+    红心快照 = 喜欢的音乐歌单全量：
+    {ids, names, pairs, blank_names}——id 集合、归一化曲名集合、(曲名,艺术家词) 对、
+    无艺术家的曲名集合。曲名+艺术家用于兜住「同曲不同 id」的分享版本。
+    失败返回 None——调用方只可判「未核实」。
+    """
+    pid = find_like_playlist_id(c, uid)
+    if pid is None:
+        log("未找到「喜欢的音乐」歌单，红心状态无法核实")
+        return None
+    try:
+        tracks = playlist_tracks_full(c, pid)
+    except Exception as e:  # noqa: BLE001
+        log(f"红心快照拉取失败：{e}")
+        return None
+    ids, names, pairs, blank = set(), set(), set(), set()
+    for tid, name, artist in tracks:
+        ids.add(tid)
+        n = norm_name(name)
+        if not n:
+            continue
+        names.add(n)
+        toks = artist_tokens(artist)
+        if not toks:
+            blank.add(n)
+        for t in toks:
+            pairs.add((n, t))
+    return {"ids": ids, "names": names, "pairs": pairs, "blank_names": blank}
+
+
 def scan_unliked(c: NcmClient, pid: int, uid: int) -> dict:
-    """查找歌单中确认未红心的曲目。红心表失败时全部记未核实，unliked 必为空。"""
+    """
+    查找歌单中确认未红心的曲目（红心 = id 命中 或 同名∧艺术家有交集）。
+    红心快照失败时全部记未核实，unliked 必为空。
+    """
     tracks = playlist_tracks_full(c, pid)
-    liked = likelist_ids(c, uid)
-    if liked is None:
+    snap = liked_snapshot(c, uid)
+    if snap is None:
         return {"unliked": [], "unknown": len(tracks)}
-    return {"unliked": [t for t in tracks if t[0] not in liked], "unknown": 0}
+    unliked = [t for t in tracks
+               if not is_hearted(t, snap["ids"], snap["names"], snap["pairs"], snap["blank_names"])]
+    soft = sum(1 for t in tracks if t[0] not in snap["ids"] and is_hearted(
+        t, snap["ids"], snap["names"], snap["pairs"], snap["blank_names"]))
+    if soft:
+        log(f"  其中 {soft} 首与红心曲同曲不同 id，按已红心排除")
+    return {"unliked": unliked, "unknown": 0}
 
 
-def delete_tracks(c: NcmClient, pid: int, track_ids: list[int], cfg: dict) -> dict:
-    """从歌单移除曲目（op=del，100/批，失败即停，全程审计）。返回 {deleted, error}。"""
+def delete_tracks(c: NcmClient, pid: int, track_ids: list[int], cfg: dict,
+                  uid: int | None = None) -> dict:
+    """
+    从歌单移除曲目（op=del，100/批，失败即停，全程审计）。
+    传 uid 时删除前用红心表复核：扫描后才红心的曲目一律不删；复核拉不到就整批中止。
+    返回 {deleted, error, kept_liked}。
+    """
+    kept: list[int] = []
+    if uid is not None:
+        fresh = likelist_ids(c, uid)
+        if fresh is None:
+            err = "无法核实红心状态（红心表拉取失败），已中止删除"
+            log(f"  {err}")
+            record_event(cfg, "error", msg_id=f"clean:{pid}", sender="歌单清理", error=err)
+            return {"deleted": [], "error": err, "kept_liked": []}
+        go = []
+        for i in track_ids:
+            (kept if i in fresh else go).append(i)
+        if kept:
+            log(f"  删除前复核：{len(kept)} 首已红心，跳过不删")
+        track_ids = go
+        if not track_ids:
+            return {"deleted": [], "error": None, "kept_liked": kept}
     deleted: list[int] = []
     err = None
     for i in range(0, len(track_ids), 100):
@@ -674,7 +778,7 @@ def delete_tracks(c: NcmClient, pid: int, track_ids: list[int], cfg: dict) -> di
     if err:
         log(f"  删除中止：{err}")
         record_event(cfg, "error", msg_id=f"clean:{pid}", sender="歌单清理", error=err)
-    return {"deleted": deleted, "error": err}
+    return {"deleted": deleted, "error": err, "kept_liked": kept}
 
 
 # ----------------------------------------------------------------------------

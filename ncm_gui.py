@@ -422,8 +422,9 @@ class Handler(BaseHTTPRequestHandler):
             pls = c.get("/user/playlist", uid=uid, limit=200).get("playlist", [])
             if not any(int(p.get("id") or 0) == pid and not p.get("subscribed") for p in pls):
                 return self._err("只能清理自己创建的歌单（收藏的歌单不可修改）")
-            r = core.delete_tracks(c, pid, ids, cfg)
-            return self._ok(deleted=r["deleted"], error=r["error"])
+            r = core.delete_tracks(c, pid, ids, cfg, uid=uid)
+            return self._ok(deleted=r["deleted"], error=r["error"],
+                            kept_liked=r.get("kept_liked") or [])
         except Exception as e:  # noqa: BLE001
             core.log(f"清理删除失败：{e}")
             return self._err(str(e))
@@ -834,7 +835,7 @@ pre.jsonview{background:var(--s2); border-radius:8px; padding:14px; max-height:3
       <button class="btn green" id="btnCleanScan" onclick="doCleanScan()">查找未红心</button>
       <button class="btn outline" id="btnCleanDel" onclick="doCleanDelete()" disabled>删除勾选</button>
     </div>
-    <div class="summary" id="cleanSummary">先选歌单再点「查找未红心」。只把<b>确认</b>未红心的曲目列出来（默认全选）；红心状态无法核实的曲目一律跳过、绝不进删除列表。删除只从所选歌单移除，不影响红心状态。</div>
+    <div class="summary" id="cleanSummary">先选歌单再点「查找未红心」。只把<b>确认</b>未红心的曲目列出来（默认全选）；红心状态无法核实的一律跳过，同曲不同 id 的红心曲也按已红心排除，绝不进删除列表。删除只从所选歌单移除，不影响红心状态。</div>
     <div class="tablewrap">
       <table id="cleanTable" style="display:none">
         <thead><tr>
@@ -1176,14 +1177,16 @@ async function doCleanDelete() {
     const r = await api('/api/clean-delete', {method: 'POST', body: {playlist_id: Number($('cleanPl').value), ids}});
     const done = new Set((r.deleted || []).map(Number));
     rows.forEach(c => { if (done.has(Number(c.dataset.id))) c.closest('tr').remove(); });
+    const kept = (r.kept_liked || []).length;
+    const keptMsg = kept ? `；删除前复核 ${kept} 首已红心跳过` : '';
     if (r.error) {
       toast(`已删 ${done.size} 首后中止：${r.error}`, 'err');
-      $('cleanSummary').innerHTML = `<span style="color:var(--red)">删除中止：${r.error}</span> · 已移除 ${done.size} 首，其余未动`;
+      $('cleanSummary').innerHTML = `<span style="color:var(--red)">删除中止：${r.error}</span> · 已移除 ${done.size} 首${keptMsg}，其余未动`;
     } else {
-      toast(`已从歌单移除 ${done.size} 首`, 'ok');
-      $('cleanSummary').innerHTML = `已移除 <b>${done.size}</b> 首 · 可重新「查找未红心」核对剩余`;
+      toast(`已从歌单移除 ${done.size} 首${keptMsg}`, 'ok');
+      $('cleanSummary').innerHTML = `已移除 <b>${done.size}</b> 首${keptMsg} · 可重新「查找未红心」核对剩余，或用下方「撤销删除」恢复`;
     }
-    loadHistory();
+    loadHistory(); loadCleanHistory();
   } catch (e) { toast(e.message, 'err'); }
   finally { busy(btn, false); }
 }
