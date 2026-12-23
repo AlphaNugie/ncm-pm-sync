@@ -781,6 +781,57 @@ def delete_tracks(c: NcmClient, pid: int, track_ids: list[int], cfg: dict,
     return {"deleted": deleted, "error": err, "kept_liked": kept}
 
 
+def list_delete_records(cfg: dict) -> list[dict]:
+    """审计流水里的全部删除记录（新→旧）。"""
+    path = HERE / cfg.get("history_file", "sync_history.jsonl")
+    out: list[dict] = []
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if r.get("event") == "deleted" and r.get("track_ids"):
+            out.append(r)
+    return list(reversed(out))
+
+
+def restore_tracks(c: NcmClient, pid: int, track_ids: list[int], cfg: dict) -> dict:
+    """
+    撤销删除：把记录里的曲目倒序加回（网易云新曲靠前插入，倒序收才能保住相对顺序；
+    无法插回原位置，整批落在歌单前部）。已在歌单的跳过防重复；失败即停；记 restored 审计。
+    返回 {restored, skipped, error}。
+    """
+    existing = {t[0] for t in playlist_tracks_full(c, pid)}
+    todo = [i for i in reversed(list(dict.fromkeys(track_ids))) if i not in existing]
+    skipped = len(set(track_ids)) - len(todo)
+    restored: list[int] = []
+    err = None
+    for i in range(0, len(todo), 100):
+        batch = todo[i : i + 100]
+        try:
+            res = c.post("/playlist/tracks", op="add", pid=pid, tracks=",".join(map(str, batch)))
+            code = resp_code(res)
+            if code != 200:
+                err = f"批次{i // 100 + 1} 失败 code={code}：{str(res)[:160]}"
+                break
+        except Exception as e:  # noqa: BLE001
+            err = str(e)
+            break
+        restored.extend(batch)
+        log(f"  已恢复 {len(batch)} 首（累计 {len(restored)}）")
+    if restored:
+        record_event(cfg, "restored", msg_id=f"restore:{pid}", sender="歌单清理",
+                     count=len(restored), track_ids=restored, playlist_id=pid, skipped=skipped)
+    if err:
+        log(f"  恢复中止：{err}")
+        record_event(cfg, "error", msg_id=f"restore:{pid}", sender="歌单清理", error=err)
+    return {"restored": restored, "skipped": skipped, "error": err}
+
+
 # ----------------------------------------------------------------------------
 # 同步核心：collect_plan（只读采集） + commit_plan（入库记账）
 # CLI 与 GUI 共用，GUI 可在两段之间插入人工勾选

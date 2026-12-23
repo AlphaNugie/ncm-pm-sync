@@ -258,6 +258,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/clean-delete" and method == "POST":
             return self._clean_delete(self._body())
 
+        if path == "/api/clean-history" and method == "GET":
+            return self._clean_history()
+
+        if path == "/api/clean-restore" and method == "POST":
+            return self._clean_restore(self._body())
+
         self._err("未知接口：" + path, 404)
 
     # ---- 各业务端点 ----
@@ -437,6 +443,41 @@ class Handler(BaseHTTPRequestHandler):
         profile = acc.get("profile") or (acc.get("data") or {}).get("profile") or {}
         uid = profile.get("userId") or (acc.get("data") or {}).get("userId")
         return int(uid) if uid else None
+
+    def _clean_history(self) -> None:
+        cfg = load_cfg()
+        recs = core.list_delete_records(cfg)
+        return self._ok(records=recs)
+
+    def _clean_restore(self, body: dict) -> None:
+        try:
+            pid = int(body.get("playlist_id") or 0)
+            ids = [int(x) for x in (body.get("track_ids") or [])]
+        except (TypeError, ValueError):
+            return self._err("参数无效")
+        if not pid or not ids:
+            return self._err("没有要恢复的曲目")
+        if not BUSY.acquire(blocking=False):
+            return self._err("已有任务在执行，请稍候")
+        try:
+            cfg = load_cfg()
+            c = core.NcmClient(cfg)
+            if not c.load_cookie(HERE / cfg["cookie_file"]):
+                return self._err("未登录")
+            uid = self._uid(c)
+            if not uid:
+                return self._err("cookie 已失效，请重新登录")
+            # 信任边界：只能恢复到自己创建的歌单
+            pls = c.get("/user/playlist", uid=uid, limit=200).get("playlist", [])
+            if not any(int(p.get("id") or 0) == pid and not p.get("subscribed") for p in pls):
+                return self._err("只能恢复到自己创建的歌单")
+            r = core.restore_tracks(c, pid, ids, cfg)
+            return self._ok(restored=r["restored"], skipped=r["skipped"], error=r["error"])
+        except Exception as e:  # noqa: BLE001
+            core.log(f"恢复失败：{e}")
+            return self._err(str(e))
+        finally:
+            BUSY.release()
 
     def _plan(self) -> None:
         global LAST_PLAN, LAST_PLAN_AT
@@ -789,6 +830,7 @@ pre.jsonview{background:var(--s2); border-radius:8px; padding:14px; max-height:3
         <option value="skip">仅跳过</option>
         <option value="error">仅失败</option>
         <option value="deleted">仅删除</option>
+        <option value="restored">仅恢复</option>
         <option value="dry_run">仅预演</option>
       </select>
       <button class="btn dark sm" onclick="loadHistory()">刷新</button>
@@ -835,7 +877,7 @@ pre.jsonview{background:var(--s2); border-radius:8px; padding:14px; max-height:3
       <button class="btn green" id="btnCleanScan" onclick="doCleanScan()">查找未红心</button>
       <button class="btn outline" id="btnCleanDel" onclick="doCleanDelete()" disabled>删除勾选</button>
     </div>
-    <div class="summary" id="cleanSummary">先选歌单再点「查找未红心」。只把<b>确认</b>未红心的曲目列出来（默认全选）；红心状态无法核实的一律跳过，同曲不同 id 的红心曲也按已红心排除，绝不进删除列表。删除只从所选歌单移除，不影响红心状态。</div>
+    <div class="summary" id="cleanSummary">先选歌单再点「查找未红心」。只把<b>确认</b>未红心的曲目列出来（默认全选）；红心状态无法核实的一律跳过，同曲不同 id 的红心曲也按已红心排除，绝不进删除列表。删除只从所选歌单移除、不影响红心；删错了可用下方「撤销删除」按审计记录整笔恢复。</div>
     <div class="tablewrap">
       <table id="cleanTable" style="display:none">
         <thead><tr>
@@ -845,7 +887,15 @@ pre.jsonview{background:var(--s2); border-radius:8px; padding:14px; max-height:3
         <tbody></tbody>
       </table>
     </div>
-    <div class="hint">删除不可撤销，执行前有二次确认 · 每次删除记入审计流水（④ 区可查）</div>
+    <div class="hint">删除不可撤销（本页可撤销——见下方「撤销删除」，按审计记录恢复） · 每次删除/恢复都记入审计流水（④ 区可查）</div>
+    <div class="row" style="margin-top:12px">
+      <div style="flex:2"><label>撤销删除（按审计记录整笔恢复）</label>
+        <select id="undoRec"></select>
+      </div>
+      <div style="flex:0 0 auto; align-self:end">
+        <button class="btn outline" id="btnRestore" onclick="doRestore()">恢复这笔</button>
+      </div>
+    </div>
   </section>
 </div>
 
@@ -1191,6 +1241,45 @@ async function doCleanDelete() {
   finally { busy(btn, false); }
 }
 
+/* ---- ⑥ 撤销删除（按审计记录整笔恢复） ---- */
+let UNDO_RECS = [];
+
+async function loadCleanHistory() {
+  try {
+    const r = await api('/api/clean-history');
+    UNDO_RECS = r.records || [];
+    const sel = $('undoRec');
+    if (!UNDO_RECS.length) {
+      sel.innerHTML = '<option value="">没有删除记录</option>';
+      $('btnRestore').disabled = true;
+      return;
+    }
+    sel.innerHTML = UNDO_RECS.map((rec, i) =>
+      `<option value="${i}">${rec.ts} · ${rec.count} 首 → 歌单 ${rec.playlist_id}</option>`).join('');
+    $('btnRestore').disabled = false;
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function doRestore() {
+  const idx = Number($('undoRec').value);
+  const rec = UNDO_RECS[idx];
+  if (!rec) return toast('请先选择删除记录', 'err');
+  if (!confirm(`将把 ${rec.count} 首加回歌单 ${rec.playlist_id}（已存在的跳过；整批落在歌单前部，相对顺序保留）。确定？`)) return;
+  const btn = $('btnRestore');
+  busy(btn, true, '恢复中');
+  try {
+    const r = await api('/api/clean-restore', {method: 'POST', body: {playlist_id: rec.playlist_id, track_ids: rec.track_ids}});
+    const skipped = r.skipped ? `，${r.skipped} 首已在歌单跳过` : '';
+    if (r.error) {
+      toast(`已恢复 ${(r.restored || []).length} 首后中止：${r.error}`, 'err');
+    } else {
+      toast(`已恢复 ${(r.restored || []).length} 首${skipped}`, 'ok');
+    }
+    loadHistory(); loadCleanHistory();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { busy(btn, false); }
+}
+
 async function doPlan(force) {
   const btn = force ? $('btnPlanForce') : $('btnPlan');
   busy(btn, true, '采集中');
@@ -1257,9 +1346,9 @@ async function loadHistory() {
     const filter = $('histFilter').value;
     let recs = (await api('/api/history?limit=80')).records;
     if (filter) recs = recs.filter(r => r.event === filter);
-    const EV = {added:'t-added', skip:'t-skip', error:'t-err', dry_run:'t-unread', deleted:'t-err'};
+    const EV = {added:'t-added', skip:'t-skip', error:'t-err', dry_run:'t-unread', deleted:'t-err', restored:'t-added'};
     $('histBody').innerHTML = recs.length ? recs.map(r => {
-      const detail = r.event === 'added' || r.event === 'dry_run' || r.event === 'deleted'
+      const detail = r.event === 'added' || r.event === 'dry_run' || r.event === 'deleted' || r.event === 'restored'
         ? `${r.count} 首 ${(r.track_ids || []).slice(0, 6).join(', ')}` + (r.count > 6 ? '…' : '')
         : (r.reason || r.error || '');
       return `<tr><td>${r.ts || ''}</td><td><span class="tag ${EV[r.event] || 't-skip'}">${r.event}</span></td>
@@ -1322,6 +1411,7 @@ function toggleLog() { $('logbody').style.display = $('logbody').style.display =
   await refreshStatus();
   await loadHistory();
   loadCleanPl();
+  loadCleanHistory();
   pollLogs();
   setInterval(pollLogs, 1500);
   setInterval(refreshStatus, 8000);
