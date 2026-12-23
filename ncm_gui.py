@@ -264,6 +264,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/clean-restore" and method == "POST":
             return self._clean_restore(self._body())
 
+        if path == "/api/vanished" and method == "POST":
+            return self._vanished(self._body())
+
         self._err("未知接口：" + path, 404)
 
     # ---- 各业务端点 ----
@@ -475,6 +478,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(restored=r["restored"], skipped=r["skipped"], error=r["error"])
         except Exception as e:  # noqa: BLE001
             core.log(f"恢复失败：{e}")
+            return self._err(str(e))
+        finally:
+            BUSY.release()
+
+    def _vanished(self, body: dict) -> None:
+        try:
+            pid = int(body.get("playlist_id") or 0)
+        except (TypeError, ValueError):
+            return self._err("无效的歌单 id")
+        if not pid:
+            return self._err("请选择目标歌单")
+        if not BUSY.acquire(blocking=False):
+            return self._err("已有任务在执行，请稍候")
+        try:
+            cfg = load_cfg()
+            c = core.NcmClient(cfg)
+            if not c.load_cookie(HERE / cfg["cookie_file"]):
+                return self._err("未登录")
+            uid = self._uid(c)
+            if not uid:
+                return self._err("cookie 已失效，请重新登录")
+            res = core.vanished_report(c, pid, uid, cfg)
+            core.log(f"失踪核查：无记录失踪 {res['unexplained']} 首（红心 {res['hearted']}），"
+                     f"有删除记录 {res['recorded']} 首")
+            return self._ok(**res)
+        except Exception as e:  # noqa: BLE001
+            core.log(f"失踪核查失败：{e}")
             return self._err(str(e))
         finally:
             BUSY.release()
@@ -896,6 +926,29 @@ pre.jsonview{background:var(--s2); border-radius:8px; padding:14px; max-height:3
         <button class="btn outline" id="btnRestore" onclick="doRestore()">恢复这笔</button>
       </div>
     </div>
+    <div class="row" style="margin-top:12px">
+      <div style="flex:2"><label>失踪核查（本工具入库/恢复过、现在不在歌单的曲目）</label>
+        <button class="btn dark" id="btnVanish" onclick="doVanish()">开始核查</button>
+      </div>
+      <div style="flex:0 0 auto; align-self:end">
+        <button class="btn outline" id="btnVanishRestore" onclick="doVanishRestore()" disabled>补回勾选</button>
+      </div>
+    </div>
+    <div class="summary" id="vanishSummary">对照审计台账与歌单现状：找出「曾入库/恢复过、现在不在、又没有删除记录」的曲目（无记录失踪），有删除记录的消失单独归类。默认只勾无记录失踪的，勾选后「补回勾选」加回原歌单。</div>
+    <div class="btnrow" style="margin-top:0">
+      <button class="btn dark sm" id="vfAll" onclick="filterVanish('all')">全部</button>
+      <button class="btn outline sm" id="vfHearted" onclick="filterVanish('hearted')">只看红心</button>
+      <button class="btn outline sm" id="vfUnexpl" onclick="filterVanish('unexplained')">只看无记录失踪</button>
+    </div>
+    <div class="tablewrap">
+      <table id="vanishTable" style="display:none">
+        <thead><tr>
+          <th style="width:34px"><input type="checkbox" class="chk" id="chkVanishAll" onchange="toggleVanishAll(this)"></th>
+          <th>入库日</th><th>曲名</th><th>艺术家</th><th>性质</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
   </section>
 </div>
 
@@ -1276,6 +1329,104 @@ async function doRestore() {
       toast(`已恢复 ${(r.restored || []).length} 首${skipped}`, 'ok');
     }
     loadHistory(); loadCleanHistory();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { busy(btn, false); }
+}
+
+/* ---- ⑥ 失踪核查 + 补回勾选 ---- */
+let VANISH_ROWS = [];
+let VANISH_MODE = 'all';
+
+function toggleVanishAll(el) {
+  document.querySelectorAll('#vanishTable .vanishchk').forEach(c => c.checked = el.checked);
+}
+
+function vanishRowHtml([id, name, artist, date, hearted, nature]) {
+  const isUn = nature === 'unexplained';
+  const heart = hearted === true
+    ? ' <span class="tag t-added" title="已红心">❤</span>'
+    : (hearted === null ? ' <span class="tag t-skip" title="红心状态未知">?</span>' : '');
+  const nat = isUn
+    ? '<span class="tag t-err">无记录失踪</span>'
+    : '<span class="tag t-skip">有删除记录</span>';
+  return `<tr>
+      <td><input type="checkbox" class="chk vanishchk" data-id="${id}" ${isUn ? 'checked' : ''}></td>
+      <td class="mono">${date || '-'}</td>
+      <td title="id ${id}">${name || '#' + id}${heart}</td>
+      <td>${artist || '-'}</td>
+      <td>${nat}</td>
+    </tr>`;
+}
+
+function filterVanish(mode) {
+  VANISH_MODE = mode;
+  const rows = VANISH_ROWS.filter(r =>
+    mode === 'all' ? true
+    : mode === 'hearted' ? r[4] === true
+    : r[5] === 'unexplained');
+  const tb = $('vanishTable');
+  tb.querySelector('tbody').innerHTML = rows.map(vanishRowHtml).join('')
+    || '<tr><td colspan="5" class="hint">该筛选下没有曲目</td></tr>';
+  tb.style.display = rows.length ? 'table' : 'none';
+  ['vfAll', 'vfHearted', 'vfUnexpl'].forEach(id => $(id).className = 'btn outline sm');
+  $({all: 'vfAll', hearted: 'vfHearted', unexplained: 'vfUnexpl'}[mode]).className = 'btn dark sm';
+  $('chkVanishAll').checked = rows.some(r => r[5] === 'unexplained');
+}
+
+function renderVanish(r) {
+  VANISH_ROWS = r.rows || [];
+  const nUn = r.unexplained || 0;
+  const nH = r.hearted || 0;
+  let msg = `无记录失踪 <b>${nUn}</b> 首`
+    + (nH ? `（其中 <b style="color:var(--green)">红心 ${nH}</b> 首，点「只看红心」筛选）` : '')
+    + `；有删除记录消失 ${r.recorded || 0} 首（默认不勾，可手动勾选补回）`;
+  if (r.liked_ok === false) {
+    msg += '；<span style="color:var(--orange)">红心表拉取失败，❤ 标记为未知</span>';
+  }
+  if (nUn === 0 && nH === 0 && !VANISH_ROWS.length) {
+    msg = '没有失踪曲目——台账与歌单现状一致';
+  }
+  $('vanishSummary').innerHTML = msg;
+  $('btnVanishRestore').disabled = nUn === 0;
+  filterVanish(nH > 0 ? 'hearted' : 'all');  // 有红心时默认聚焦红心，一眼锁定
+}
+
+async function doVanish() {
+  const pid = Number($('cleanPl').value);
+  if (!pid) return toast('请先选择目标歌单', 'err');
+  const btn = $('btnVanish');
+  busy(btn, true, '核查中');
+  $('vanishSummary').innerHTML = '<span class="spin"></span> 正在对照审计台账与歌单现状…';
+  try {
+    const r = await api('/api/vanished', {method: 'POST', body: {playlist_id: pid}});
+    renderVanish(r);
+  } catch (e) { toast(e.message, 'err'); $('vanishSummary').textContent = '核查失败：' + e.message; }
+  finally { busy(btn, false); }
+}
+
+async function doVanishRestore() {
+  const rows = Array.from(document.querySelectorAll('#vanishTable .vanishchk:checked'));
+  const ids = rows.map(c => Number(c.dataset.id));
+  if (!ids.length) return toast('请先勾选要补回的曲目', 'err');
+  if (!confirm(`将把 ${ids.length} 首加回歌单（已在歌单的跳过；落在歌单前部）。确定？`)) return;
+  const btn = $('btnVanishRestore');
+  busy(btn, true, '补回中');
+  try {
+    const r = await api('/api/clean-restore', {
+      method: 'POST',
+      body: {playlist_id: Number($('cleanPl').value), track_ids: ids}
+    });
+    const done = new Set((r.restored || []).map(Number));
+    rows.forEach(c => { if (done.has(Number(c.dataset.id))) c.closest('tr').remove(); });
+    VANISH_ROWS = VANISH_ROWS.filter(row => !done.has(Number(row[0])));
+    const skipped = r.skipped ? `，${r.skipped} 首已在歌单跳过` : '';
+    if (r.error) {
+      toast(`已补回 ${done.size} 首后中止：${r.error}`, 'err');
+    } else {
+      toast(`已补回 ${done.size} 首${skipped}`, 'ok');
+    }
+    $('btnVanishRestore').disabled = !document.querySelector('#vanishTable .vanishchk:checked');
+    loadHistory();
   } catch (e) { toast(e.message, 'err'); }
   finally { busy(btn, false); }
 }

@@ -832,6 +832,88 @@ def restore_tracks(c: NcmClient, pid: int, track_ids: list[int], cfg: dict) -> d
     return {"restored": restored, "skipped": skipped, "error": err}
 
 
+def vanished_report(c: NcmClient, pid: int, uid: int, cfg: dict) -> dict:
+    """
+    失踪核查：审计台账（added ∪ restored）− 已记录删除 − 当前歌单 = 无记录失踪；
+    有 deleted 记录且已不在歌单的归入「有删除记录」（对照用）。
+    红心表拉不到时 hearted 记 None（未知），不影响失踪判定。
+    返回 {rows, unexplained, recorded, hearted, liked_ok}；
+    rows 每行 [id, 曲名, 艺术家, 入库日, hearted, nature]，nature: unexplained|recorded。
+    """
+    path = HERE / cfg.get("history_file", "sync_history.jsonl")
+    expected: dict[int, str] = {}
+    deleted_ids: set[int] = set()
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            try:
+                if int(r.get("playlist_id") or 0) != pid:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            ev = r.get("event")
+            if ev in ("added", "restored"):
+                day = str(r.get("ts") or "")[:10]
+                for t in r.get("track_ids") or []:
+                    try:
+                        expected.setdefault(int(t), day)
+                    except (TypeError, ValueError):
+                        pass
+            elif ev == "deleted":
+                for t in r.get("track_ids") or []:
+                    try:
+                        deleted_ids.add(int(t))
+                    except (TypeError, ValueError):
+                        pass
+
+    current = {t[0] for t in playlist_tracks_full(c, pid)}
+    liked = likelist_ids(c, uid)  # None -> 红心未知
+    gone_unexpl = [i for i in expected if i not in current and i not in deleted_ids]
+    gone_rec = [i for i in expected if i not in current and i in deleted_ids]
+
+    # 取名（仅失踪曲目；/song/detail 100/批）
+    names: dict[int, tuple[str, str]] = {}
+    all_ids = gone_unexpl + gone_rec
+    for i in range(0, len(all_ids), 100):
+        batch = all_ids[i:i + 100]
+        try:
+            data = c.get("/song/detail", ids=",".join(map(str, batch)))
+        except Exception as e:  # noqa: BLE001
+            log(f"  失踪曲目取名失败：{e}")
+            break
+        for s in data.get("songs") or []:
+            if not isinstance(s, dict) or not s.get("id"):
+                continue
+            artists = "、".join(a.get("name") or "" for a in (s.get("ar") or [])
+                               if isinstance(a, dict) and a.get("name"))
+            names[int(s["id"])] = (str(s.get("name") or ""), artists)
+
+    def make_row(tid: int, nature: str) -> list:
+        n, a = names.get(tid, ("", ""))
+        hearted = None if liked is None else (tid in liked)
+        return [tid, n or f"#{tid}", a, expected.get(tid, ""), hearted, nature]
+
+    rows = sorted((make_row(i, "unexplained") for i in gone_unexpl),
+                  key=lambda x: (x[3], x[0]))
+    rows += sorted((make_row(i, "recorded") for i in gone_rec),
+                   key=lambda x: (x[3], x[0]))
+    log(f"失踪核查：无记录失踪 {len(gone_unexpl)} 首（红心 "
+        f"{sum(1 for r in rows if r[5] == 'unexplained' and r[4])} 首）"
+        f"，有删除记录消失 {len(gone_rec)} 首")
+    return {
+        "rows": rows,
+        "unexplained": len(gone_unexpl),
+        "recorded": len(gone_rec),
+        "hearted": sum(1 for r in rows if r[5] == "unexplained" and r[4]),
+        "liked_ok": liked is not None,
+    }
+
+
 # ----------------------------------------------------------------------------
 # 同步核心：collect_plan（只读采集） + commit_plan（入库记账）
 # CLI 与 GUI 共用，GUI 可在两段之间插入人工勾选
